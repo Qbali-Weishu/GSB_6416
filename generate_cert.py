@@ -6,7 +6,7 @@
 
 import argparse
 import ipaddress
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
@@ -24,14 +24,12 @@ def generate_certificate(expired=False, days_valid=365, days_expired=1):
         days_expired: 过期证书已过期的天数（天）
     """
     
-    # 生成RSA密钥对
     private_key = rsa.generate_private_key(
         public_exponent=65537,
         key_size=2048,
         backend=default_backend()
     )
     
-    # 创建证书主题
     subject = x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "CN"),
         x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, "Beijing"),
@@ -40,26 +38,21 @@ def generate_certificate(expired=False, days_valid=365, days_expired=1):
         x509.NameAttribute(NameOID.COMMON_NAME, "localhost"),
     ])
     
-    # 设置证书有效期
     if expired:
-        # 生成过期证书：有效期在过去
-        valid_to = datetime.now() - timedelta(days=days_expired)
+        valid_to = datetime.now(timezone.utc) - timedelta(days=days_expired)
         valid_from = valid_to - timedelta(days=365)
     else:
-        # 生成有效证书
-        valid_from = datetime.now()
+        valid_from = datetime.now(timezone.utc)
         valid_to = valid_from + timedelta(days=days_valid)
     
-    # 构建证书
     builder = x509.CertificateBuilder()
     builder = builder.subject_name(subject)
-    builder = builder.issuer_name(subject)  # 自签名，签发者=主题
+    builder = builder.issuer_name(subject)
     builder = builder.public_key(private_key.public_key())
     builder = builder.serial_number(x509.random_serial_number())
     builder = builder.not_valid_before(valid_from)
     builder = builder.not_valid_after(valid_to)
     
-    # 添加扩展（SAN）
     builder = builder.add_extension(
         x509.SubjectAlternativeName([
             x509.DNSName("localhost"),
@@ -68,7 +61,6 @@ def generate_certificate(expired=False, days_valid=365, days_expired=1):
         critical=False
     )
     
-    # 签名证书
     certificate = builder.sign(
         private_key=private_key,
         algorithm=hashes.SHA256(),
@@ -81,7 +73,6 @@ def generate_certificate(expired=False, days_valid=365, days_expired=1):
 def save_files(private_key, certificate, key_path="server.key", cert_path="server.crt"):
     """保存私钥和证书到文件"""
     
-    # 保存私钥
     with open(key_path, "wb") as f:
         f.write(private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
@@ -89,7 +80,6 @@ def save_files(private_key, certificate, key_path="server.key", cert_path="serve
             encryption_algorithm=serialization.NoEncryption()
         ))
     
-    # 保存证书
     with open(cert_path, "wb") as f:
         f.write(certificate.public_bytes(
             encoding=serialization.Encoding.PEM
@@ -148,10 +138,9 @@ def main():
     print(f"  - 私钥: {args.key}")
     print(f"  - 证书: {args.cert}")
     
-    # 显示证书有效期信息
-    not_before = certificate.not_valid_before
-    not_after = certificate.not_valid_after
-    print(f"  - 有效期: {not_before} 至 {not_after}")
+    not_before = certificate.not_valid_before_utc
+    not_after = certificate.not_valid_after_utc
+    print(f"  - 有效期 (UTC): {not_before} 至 {not_after}")
 
 
 if __name__ == "__main__":
