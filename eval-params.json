@@ -1,0 +1,28 @@
+{
+  "params": [
+    {
+      "keyword": "--target",
+      "desc": "目标域名或IP地址",
+      "default": "localhost",
+      "must": false
+    },
+    {
+      "keyword": "--port",
+      "desc": "目标端口号",
+      "default": "443",
+      "must": false
+    },
+    {
+      "keyword": "--weak-ciphers-file",
+      "desc": "弱加密套件列表文件路径",
+      "default": "weak_ciphers.txt",
+      "must": false
+    },
+    {
+      "keyword": "--timeout",
+      "desc": "连接超时时间（秒）",
+      "default": "10",
+      "must": false
+    }
+  ]
+}
