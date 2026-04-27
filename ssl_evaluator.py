@@ -9,11 +9,10 @@ import ipaddress
 import json
 import socket
 import ssl
-import sys
 from datetime import datetime, timezone
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
-from cryptography.x509.oid import NameOID, ExtensionOID
+from cryptography.x509.oid import NameOID
 
 
 def load_eval_params():
@@ -125,8 +124,28 @@ def get_tls_version_name(version):
     return version_map.get(version, str(version))
 
 
+def parse_cert(cert_bin):
+    """解析二进制证书"""
+    cert = x509.load_der_x509_certificate(cert_bin, default_backend())
+    
+    not_after_utc = cert.not_valid_after_utc
+    is_expired = not_after_utc < datetime.now(timezone.utc)
+    
+    cert_info = {
+        'subject': extract_name(cert.subject),
+        'issuer': extract_name(cert.issuer),
+        'not_before': cert.not_valid_before_utc.isoformat(),
+        'not_after': cert.not_valid_after_utc.isoformat(),
+        'serial_number': hex(cert.serial_number),
+        'version': cert.version.name,
+        'signature_algorithm': get_signature_algorithm(cert),
+        'is_expired': is_expired
+    }
+    return cert_info
+
+
 def get_certificate_chain(host, port, timeout):
-    """获取完整证书链信息"""
+    """获取证书链信息"""
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
@@ -139,28 +158,13 @@ def get_certificate_chain(host, port, timeout):
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
             with context.wrap_socket(sock, server_hostname=sni_hostname) as ssl_sock:
-                # 获取协商的TLS版本
                 tls_version = ssl_sock.version()
                 tls_info['version'] = tls_version
                 tls_info['cipher'] = ssl_sock.cipher()
                 
-                # 获取证书链（getpeercert(True)返回证书链）
-                cert_chain_bin = ssl_sock.getpeercert(binary_form=True)
-                
-                if cert_chain_bin:
-                    # 解析叶证书
-                    leaf_cert = x509.load_der_x509_certificate(cert_chain_bin, default_backend())
-                    
-                    cert_info = {
-                        'subject': extract_name(leaf_cert.subject),
-                        'issuer': extract_name(leaf_cert.issuer),
-                        'not_before_utc': leaf_cert.not_valid_before_utc.isoformat(),
-                        'not_after_utc': leaf_cert.not_valid_after_utc.isoformat(),
-                        'serial_number': hex(leaf_cert.serial_number),
-                        'version': leaf_cert.version.name,
-                        'signature_algorithm': get_signature_algorithm(leaf_cert),
-                        'is_expired': leaf_cert.not_valid_after_utc < datetime.now(timezone.utc)
-                    }
+                cert_bin = ssl_sock.getpeercert(binary_form=True)
+                if cert_bin:
+                    cert_info = parse_cert(cert_bin)
                     cert_chain.append(cert_info)
                     
     except socket.timeout:
@@ -170,7 +174,7 @@ def get_certificate_chain(host, port, timeout):
     except socket.error as e:
         raise ConnectionError(f"网络连接失败: {e}")
     except Exception as e:
-        raise CertificateError(f"获取证书链时出错: {e}")
+        raise CertificateError(f"获取证书时出错: {e}")
     
     return cert_chain, tls_info
 
@@ -196,27 +200,13 @@ def load_weak_ciphers(file_path):
     return weak_ciphers
 
 
-def check_cipher_supported(cipher):
-    """检查加密套件是否被本地OpenSSL支持"""
-    try:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.set_ciphers(cipher)
-        return True
-    except ssl.SSLError:
-        return False
-
-
 def test_cipher(host, port, cipher, timeout):
     """测试特定加密套件是否被服务器接受
     
     Returns:
-        tuple: (accepted: bool, negotiated_cipher: str or None, error: str or None)
+        tuple: (accepted: bool, negotiated_cipher: str or None, extra: str or None)
     """
     sni_hostname = get_sni_hostname(host)
-    
-    # 首先检查套件是否被本地支持
-    if not check_cipher_supported(cipher):
-        return (False, None, "本地不支持此加密套件")
     
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
@@ -228,9 +218,10 @@ def test_cipher(host, port, cipher, timeout):
         with socket.create_connection((host, port), timeout=timeout) as sock:
             with context.wrap_socket(sock, server_hostname=sni_hostname) as ssl_sock:
                 negotiated_cipher = ssl_sock.cipher()
+                tls_version = ssl_sock.version()
                 if negotiated_cipher:
-                    return (True, negotiated_cipher[0], None)
-                return (False, None, "未协商到加密套件")
+                    return (True, negotiated_cipher[0], tls_version)
+                return (False, None, None)
                 
     except ssl.SSLError as e:
         return (False, None, f"TLS错误: {str(e)[:50]}")
@@ -247,7 +238,6 @@ def test_weak_ciphers(host, port, weak_ciphers, timeout):
     
     Returns:
         tuple: (accepted_ciphers: list, results: dict)
-        results包含每个套件的检测结果
     """
     accepted_ciphers = []
     results = {
@@ -260,24 +250,15 @@ def test_weak_ciphers(host, port, weak_ciphers, timeout):
     }
     
     for cipher in weak_ciphers:
-        # 检查是否被本地支持
-        if not check_cipher_supported(cipher):
-            results['skipped'] += 1
-            results['details'].append({
-                'cipher': cipher,
-                'status': 'skipped',
-                'reason': '本地不支持'
-            })
-            continue
-        
         results['tested'] += 1
-        accepted, negotiated, error = test_cipher(host, port, cipher, timeout)
+        accepted, negotiated, extra = test_cipher(host, port, cipher, timeout)
         
         detail = {
             'cipher': cipher,
             'status': 'accepted' if accepted else 'rejected',
             'negotiated': negotiated,
-            'error': error
+            'tls_version': extra if accepted and isinstance(extra, str) else None,
+            'error': extra if not accepted else None
         }
         
         if accepted:
@@ -292,31 +273,24 @@ def test_weak_ciphers(host, port, weak_ciphers, timeout):
 
 
 def evaluate_tls_version(version):
-    """评估TLS版本安全性
-    
-    Returns:
-        tuple: (score_deduction: int, risk: str or None)
-    """
-    # 定义不安全的TLS版本
+    """评估TLS版本安全性"""
     insecure_versions = {
         'TLS 1.0': ('TLS 1.0 已被弃用，存在安全漏洞', 20),
         'TLS 1.1': ('TLS 1.1 已被弃用', 10),
         'SSL 3.0': ('SSL 3.0 存在POODLE漏洞', 30),
+        'TLSv1.0': ('TLS 1.0 已被弃用，存在安全漏洞', 20),
+        'TLSv1.1': ('TLS 1.1 已被弃用', 10),
     }
     
-    if version in insecure_versions:
-        risk, deduction = insecure_versions[version]
-        return (deduction, risk)
+    for ver_pattern, (risk, deduction) in insecure_versions.items():
+        if ver_pattern in str(version):
+            return (deduction, risk)
     
     return (0, None)
 
 
 def evaluate_signature_algorithm(sig_algo):
-    """评估签名算法安全性
-    
-    Returns:
-        tuple: (score_deduction: int, risk: str or None)
-    """
+    """评估签名算法安全性"""
     weak_algorithms = {
         'sha1WithRSAEncryption': ('使用SHA1签名算法（已被弃用）', 15),
         'md5WithRSAEncryption': ('使用MD5签名算法（不安全）', 25),
@@ -331,19 +305,10 @@ def evaluate_signature_algorithm(sig_algo):
 
 
 def calculate_score(cert_chain, accepted_weak_ciphers, tls_info):
-    """计算安全评分（增强版）
-    
-    评分维度：
-    1. 证书过期状态
-    2. 证书即将过期
-    3. 弱加密套件
-    4. TLS协议版本
-    5. 签名算法
-    """
+    """计算安全评分（增强版）"""
     score = 100
     risks = []
     
-    # 1. 检查证书过期
     if cert_chain:
         for cert in cert_chain:
             if cert.get('is_expired', False):
@@ -351,22 +316,24 @@ def calculate_score(cert_chain, accepted_weak_ciphers, tls_info):
                 risks.append("证书已过期")
                 break
         
-        # 2. 检查证书有效期是否过短或即将过期
         for cert in cert_chain:
-            not_after = datetime.fromisoformat(cert['not_after_utc']).replace(tzinfo=timezone.utc)
-            now = datetime.now(timezone.utc)
-            days_until_expiry = (not_after - now).days
-            
-            if 0 < days_until_expiry < 14:
-                score -= 15
-                risks.append(f"证书即将过期 ({days_until_expiry}天后过期)")
-                break
-            elif 0 < days_until_expiry < 30:
-                score -= 10
-                risks.append(f"证书即将过期 ({days_until_expiry}天后过期)")
-                break
+            not_after = cert['not_after']
+            try:
+                not_after_dt = datetime.fromisoformat(not_after)
+                now = datetime.now(timezone.utc)
+                days_until_expiry = (not_after_dt - now).days
+                
+                if 0 < days_until_expiry < 14:
+                    score -= 15
+                    risks.append(f"证书即将过期 ({days_until_expiry}天后过期)")
+                    break
+                elif 0 < days_until_expiry < 30:
+                    score -= 10
+                    risks.append(f"证书即将过期 ({days_until_expiry}天后过期)")
+                    break
+            except Exception:
+                pass
         
-        # 3. 检查签名算法
         for cert in cert_chain:
             sig_algo = cert.get('signature_algorithm', '')
             deduction, risk = evaluate_signature_algorithm(sig_algo)
@@ -375,7 +342,6 @@ def calculate_score(cert_chain, accepted_weak_ciphers, tls_info):
                 risks.append(risk)
                 break
     
-    # 4. 检查TLS版本
     if tls_info and 'version' in tls_info:
         tls_version = tls_info['version']
         deduction, risk = evaluate_tls_version(tls_version)
@@ -383,13 +349,11 @@ def calculate_score(cert_chain, accepted_weak_ciphers, tls_info):
             score -= deduction
             risks.append(risk)
     
-    # 5. 检查弱加密套件
     if accepted_weak_ciphers:
         num_weak = len(accepted_weak_ciphers)
         score -= min(num_weak * 5, 100)
         risks.append(f"服务器接受 {num_weak} 个弱加密套件")
     
-    # 确保评分不低于0
     score = max(0, score)
     
     return score, risks
@@ -432,7 +396,6 @@ def main():
     accepted_weak_ciphers = []
     cipher_test_results = {}
     
-    # 1. 证书链检查
     print("\n[1/4] 证书链检查")
     print("-" * 60)
     
@@ -445,22 +408,24 @@ def main():
                 print(f"  主题: {cert['subject'].get('common_name', 'N/A')}")
                 print(f"  颁发者: {cert['issuer'].get('common_name', 'N/A')}")
                 print(f"  签名算法: {cert['signature_algorithm']}")
-                print(f"  有效期 (UTC): {cert['not_before_utc']} 至 {cert['not_after_utc']}")
+                print(f"  有效期: {cert['not_before']} 至 {cert['not_after']}")
                 
                 if cert['is_expired']:
                     print(f"  状态: 已过期 ⚠️")
                 else:
-                    not_after = datetime.fromisoformat(cert['not_after_utc']).replace(tzinfo=timezone.utc)
-                    days_left = (not_after - datetime.now(timezone.utc)).days
-                    print(f"  剩余天数: {days_left}天")
+                    try:
+                        not_after_dt = datetime.fromisoformat(cert['not_after'])
+                        days_left = (not_after_dt - datetime.now(timezone.utc)).days
+                        print(f"  剩余天数: {days_left}天")
+                    except Exception:
+                        pass
             
-            # 显示TLS版本信息
             if tls_info.get('version'):
                 print(f"\n协商TLS版本: {tls_info['version']}")
             if tls_info.get('cipher'):
                 print(f"协商加密套件: {tls_info['cipher'][0]}")
         else:
-            print("无法获取证书链信息")
+            print("无法获取证书信息")
             
     except ConnectionTimeoutError as e:
         print(f"错误: {e}")
@@ -478,7 +443,6 @@ def main():
         print(f"错误: {e}")
         return
     
-    # 2. 弱加密套件检测
     print("\n[2/4] 弱加密套件检测")
     print("-" * 60)
     
@@ -489,7 +453,6 @@ def main():
         host, port, weak_ciphers, timeout
     )
     
-    # 显示检测统计
     print(f"\n检测统计:")
     print(f"  总数: {cipher_test_results['total']}")
     print(f"  已测试: {cipher_test_results['tested']}")
@@ -504,22 +467,20 @@ def main():
     else:
         print("\n✓ 服务器未接受任何检测的弱加密套件")
     
-    # 3. 详细结果（可选）
-    print("\n[3/4] 详细检测结果")
+    print("\n[3/4] 详细检测结果（前10个）")
     print("-" * 60)
     
-    for detail in cipher_test_results['details'][:10]:  # 只显示前10个
+    for detail in cipher_test_results['details'][:10]:
         status_icon = "✓" if detail['status'] == 'accepted' else "✗"
-        status_color = "⚠️ " if detail['status'] == 'accepted' else ""
-        skip_note = " (跳过)" if detail['status'] == 'skipped' else ""
-        print(f"  {status_icon} {detail['cipher']}{skip_note} {status_color}")
+        status_marker = "⚠️ " if detail['status'] == 'accepted' else ""
+        tls_ver = f" [{detail.get('tls_version', '')}]" if detail.get('tls_version') else ""
+        print(f"  {status_icon} {detail['cipher']}{tls_ver} {status_marker}")
         if detail.get('error'):
             print(f"      原因: {detail['error']}")
     
     if len(cipher_test_results['details']) > 10:
         print(f"  ... 还有 {len(cipher_test_results['details']) - 10} 个结果")
     
-    # 4. 综合评分
     print("\n[4/4] 综合评估")
     print("-" * 60)
     

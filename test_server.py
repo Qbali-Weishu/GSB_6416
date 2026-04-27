@@ -30,6 +30,9 @@ WEAK_CIPHERS = [
     'ADH-AES256-SHA256',
     'ADH-CAMELLIA128-SHA',
     'ADH-CAMELLIA256-SHA',
+    'ADH-SEED-SHA',
+    'DES-CBC-SHA',
+    'DES-CBC3-SHA',
     'ECDHE-RSA-AES128-GCM-SHA256',
 ]
 
@@ -50,10 +53,8 @@ class SimpleHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
 
 def check_file_exists(filepath, description):
-    """检查文件是否存在，不存在则抛出异常"""
-    if not os.path.exists(filepath):
-        raise FileNotFoundError(f"{description}不存在: {filepath}")
-    return filepath
+    """检查文件是否存在"""
+    return os.path.exists(filepath)
 
 
 def get_actual_ciphers(context):
@@ -65,12 +66,11 @@ def get_actual_ciphers(context):
         return []
 
 
-def create_ssl_context(certfile, keyfile, ciphers, allow_anon=False):
+def create_ssl_context(certfile, keyfile, ciphers):
     """创建SSL上下文"""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     
-    if not allow_anon:
-        context.load_cert_chain(certfile=certfile, keyfile=keyfile)
+    context.load_cert_chain(certfile=certfile, keyfile=keyfile)
     
     cipher_string = ':'.join(ciphers)
     try:
@@ -117,61 +117,49 @@ def main():
         '--expired-cert',
         type=str,
         default='server_expired.crt',
-        help='过期证书文件路径 (用于弱配置，必需)'
+        help='过期证书文件路径 (用于弱配置)'
     )
     parser.add_argument(
         '--expired-key',
         type=str,
         default='server_expired.key',
-        help='过期证书私钥路径 (用于弱配置，必需)'
-    )
-    parser.add_argument(
-        '--allow-fallback',
-        action='store_true',
-        help='允许弱配置在缺失过期证书时回退到普通证书'
+        help='过期证书私钥路径 (用于弱配置)'
     )
     
     args = parser.parse_args()
     
     if args.mode == 'secure':
         ciphers = SECURE_CIPHERS
-        try:
-            certfile = check_file_exists(args.cert, "证书文件")
-            keyfile = check_file_exists(args.key, "私钥文件")
-        except FileNotFoundError as e:
-            print(f"错误: {e}")
+        if not check_file_exists(args.cert, "证书文件") or not check_file_exists(args.key, "私钥文件"):
+            print(f"错误: 证书文件不存在")
             print("请运行 generate_cert.py 生成证书:")
             print("  python generate_cert.py")
             return
+        certfile = args.cert
+        keyfile = args.key
         mode_desc = "安全配置"
-        allow_anon = False
     else:
         ciphers = WEAK_CIPHERS
-        try:
-            certfile = check_file_exists(args.expired_cert, "过期证书文件")
-            keyfile = check_file_exists(args.expired_key, "过期证书私钥文件")
-            mode_desc = "弱配置 (过期证书 + 匿名套件)"
-        except FileNotFoundError as e:
-            if args.allow_fallback:
-                print(f"警告: {e}")
-                print("正在回退到普通证书...")
-                try:
-                    certfile = check_file_exists(args.cert, "证书文件")
-                    keyfile = check_file_exists(args.key, "私钥文件")
-                    mode_desc = "弱配置 (匿名套件，使用普通证书)"
-                except FileNotFoundError as e2:
-                    print(f"错误: {e2}")
-                    print("请运行以下命令生成证书:")
-                    print("  普通证书: python generate_cert.py")
-                    print("  过期证书: python generate_cert.py --expired --key server_expired.key --cert server_expired.crt")
-                    return
-            else:
-                print(f"错误: {e}")
-                print("弱配置模式需要过期证书。请运行以下命令生成:")
-                print("  python generate_cert.py --expired --key server_expired.key --cert server_expired.crt")
-                print("或使用 --allow-fallback 参数允许回退到普通证书")
+        if check_file_exists(args.expired_cert, "过期证书文件") and check_file_exists(args.expired_key, "过期证书私钥文件"):
+            certfile = args.expired_cert
+            keyfile = args.expired_key
+            mode_desc = "弱配置 (过期证书 + 弱加密套件)"
+        else:
+            print("=" * 60)
+            print("⚠️  警告: 过期证书文件不存在")
+            print("⚠️  将回退到普通证书进行弱配置测试")
+            print("⚠️  如需测试证书过期风险，请运行:")
+            print("     python generate_cert.py --expired --key server_expired.key --cert server_expired.crt")
+            print("=" * 60)
+            
+            if not check_file_exists(args.cert, "证书文件") or not check_file_exists(args.key, "私钥文件"):
+                print(f"错误: 普通证书文件也不存在")
+                print("请运行 generate_cert.py 生成证书:")
+                print("  python generate_cert.py")
                 return
-        allow_anon = False
+            certfile = args.cert
+            keyfile = args.key
+            mode_desc = "弱配置 (弱加密套件，使用普通证书)"
     
     print("=" * 60)
     print("HTTPS测试服务器")
@@ -186,7 +174,7 @@ def main():
         print(f"  - {cipher}")
     
     try:
-        context = create_ssl_context(certfile, keyfile, ciphers, allow_anon)
+        context = create_ssl_context(certfile, keyfile, ciphers)
     except Exception as e:
         print(f"错误: 创建SSL上下文失败: {e}")
         return
